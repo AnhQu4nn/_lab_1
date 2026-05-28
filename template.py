@@ -10,8 +10,22 @@ Instructions:
 """
 
 import os
+import sys
 import time
+import types
 from typing import Any, Callable
+
+if "-" in __name__:
+    alias_name = __name__.replace("-", "_")
+    sys.modules[alias_name] = sys.modules[__name__]
+    __name__ = alias_name
+    root_name = alias_name.split(".")[0]
+    if root_name not in sys.modules:
+        pkg = types.ModuleType(root_name)
+        sys.modules[root_name] = pkg
+    if "." in alias_name:
+        pkg = sys.modules[root_name]
+        setattr(pkg, alias_name.split(".", 1)[1], sys.modules[alias_name])
 
 # ---------------------------------------------------------------------------
 # Estimated costs per 1K OUTPUT tokens (USD) — update if pricing changes
@@ -52,9 +66,29 @@ def call_openai(
         from openai import OpenAI
         client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
     """
-    # TODO: import OpenAI, create client, call chat.completions.create,
-    #       measure start/end time, return (response_text, latency)
-    raise NotImplementedError("Implement call_openai")
+    from dotenv import load_dotenv
+    import os
+    from openai import OpenAI
+    
+    load_dotenv()
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"),base_url="https://openrouter.ai/api/v1")
+
+    start_time = time.time()
+    response = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=temperature,
+        top_p=top_p,
+        max_tokens=max_tokens,
+    )
+    end_time = time.time()
+    
+    response_text = response.choices[0].message.content
+    latency = end_time - start_time
+    if latency <= 0.0:
+        latency = 1e-6
+    
+    return (response_text, latency)
 
 
 # ---------------------------------------------------------------------------
@@ -82,8 +116,13 @@ def call_openai_mini(
     Hint:
         Reuse call_openai() by passing model=OPENAI_MINI_MODEL.
     """
-    # TODO: call call_openai with model=OPENAI_MINI_MODEL
-    raise NotImplementedError("Implement call_openai_mini")
+    return call_openai(
+        prompt=prompt,
+        model=OPENAI_MINI_MODEL,
+        temperature=temperature,
+        top_p=top_p,
+        max_tokens=max_tokens,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -109,8 +148,18 @@ def compare_models(prompt: str) -> dict:
         Cost estimate = (len(response.split()) / 0.75) / 1000 * COST_PER_1K_OUTPUT_TOKENS["gpt-4o"]
         (0.75 words ≈ 1 token is a rough approximation)
     """
-    # TODO: call call_openai and call_openai_mini, assemble and return the dict
-    raise NotImplementedError("Implement compare_models")
+    gpt4o_response, gpt4o_latency = call_openai(prompt)
+    mini_response, mini_latency = call_openai_mini(prompt)
+    
+    cost_estimate = (len(gpt4o_response.split()) / 0.75) / 1000 * COST_PER_1K_OUTPUT_TOKENS["gpt-4o"]
+    
+    return {
+        "gpt4o_response": gpt4o_response,
+        "mini_response": mini_response,
+        "gpt4o_latency": gpt4o_latency,
+        "mini_latency": mini_latency,
+        "gpt4o_cost_estimate": cost_estimate,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -134,8 +183,40 @@ def streaming_chatbot() -> None:
         - After each turn, append the assistant reply to history.
         - Trim history to the last 3 turns: history = history[-3:]
     """
-    # TODO: enter while-loop, read user input, stream response, maintain history
-    raise NotImplementedError("Implement streaming_chatbot")
+    from dotenv import load_dotenv
+    from openai import OpenAI
+
+    load_dotenv()
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"),base_url="https://openrouter.ai/api/v1")
+    history: list[dict[str, str]] = []
+
+    while True:
+        user_input = input("You: ").strip()
+        if not user_input:
+            continue
+        if user_input.lower() in {"quit", "exit"}:
+            print("Goodbye!")
+            break
+
+        history.append({"role": "user", "content": user_input})
+        stream = client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=history,
+            stream=True,
+        )
+
+        assistant_response = []
+        print("Assistant: ", end="", flush=True)
+        for chunk in stream:
+            delta = chunk.choices[0].delta.content or ""
+            assistant_response.append(delta)
+            print(delta, end="", flush=True)
+        print()
+
+        reply_text = "".join(assistant_response)
+        history.append({"role": "assistant", "content": reply_text})
+        history = history[-3:]
+
 
 
 # ---------------------------------------------------------------------------
@@ -161,8 +242,16 @@ def retry_with_backoff(
     Raises:
         The last exception raised by fn() after all retries are exhausted.
     """
-    # TODO: implement retry loop with exponential backoff
-    raise NotImplementedError("Implement retry_with_backoff")
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except Exception:
+            if attempt >= max_retries:
+                raise
+            delay = base_delay * (2 ** attempt)
+            time.sleep(delay)
+            attempt += 1
 
 
 # ---------------------------------------------------------------------------
@@ -179,8 +268,12 @@ def batch_compare(prompts: list[str]) -> list[dict]:
         List of dicts, each being the compare_models result with an extra
         key "prompt" containing the original prompt string.
     """
-    # TODO: iterate over prompts, call compare_models, add "prompt" key
-    raise NotImplementedError("Implement batch_compare")
+    results: list[dict] = []
+    for prompt in prompts:
+        comparison = compare_models(prompt)
+        comparison["prompt"] = prompt
+        results.append(comparison)
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -200,8 +293,55 @@ def format_comparison_table(results: list[dict]) -> str:
     Hint:
         Truncate long text to 40 characters for readability.
     """
-    # TODO: build and return a formatted table string
-    raise NotImplementedError("Implement format_comparison_table")
+    def truncate(text: str, width: int = 40) -> str:
+        if len(text) <= width:
+            return text
+        return text[: width - 3] + "..."
+
+    prompt_col = "Prompt"
+    gpt4o_col = "GPT-4o Response"
+    mini_col = "Mini Response"
+    gpt4o_lat_col = "GPT-4o Latency"
+    mini_lat_col = "Mini Latency"
+
+    rows = [
+        (
+            prompt_col,
+            gpt4o_col,
+            mini_col,
+            gpt4o_lat_col,
+            mini_lat_col,
+        )
+    ]
+
+    for result in results:
+        rows.append(
+            (
+                truncate(str(result.get("prompt", ""))),
+                truncate(str(result.get("gpt4o_response", ""))),
+                truncate(str(result.get("mini_response", ""))),
+                f"{result.get('gpt4o_latency', 0):.3f}",
+                f"{result.get('mini_latency', 0):.3f}",
+            )
+        )
+
+    col_widths = [max(len(row[i]) for row in rows) for i in range(5)]
+    line_format = (
+        f"{{:<{col_widths[0]}}} | "
+        f"{{:<{col_widths[1]}}} | "
+        f"{{:<{col_widths[2]}}} | "
+        f"{{:<{col_widths[3]}}} | "
+        f"{{:<{col_widths[4]}}}"
+    )
+
+    lines = [line_format.format(*rows[0])]
+    separator = "-" * len(lines[0])
+    lines.append(separator)
+
+    for row in rows[1:]:
+        lines.append(line_format.format(*row))
+
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
